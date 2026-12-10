@@ -1,0 +1,18 @@
+1. Task Framing & Decision Economics
+  * Decision: Which expiring memberships to prioritize for a outbound retention call next month, subject to call-center capacity.
+  * Target (y): lapsed (Binary: 1 = member did not renew; 0 = member renewed).
+  * Prediction Unit: An individual membership renewal cycle (member_id at a specific period_end).
+  * Prediction Moment: 30 days prior to period_end (the start of the billing/renewal outreach window for memberships expiring next month).
+  * Eligible Population: Active members whose current membership term expires in the upcoming month (period_end in $[T+1, T+30]$) and who have not already auto-renewed or explicitly cancelled prior to the prediction moment.
+  * Cost & Capacity Matrix:
+    - Cost of Retention Call ($C_{\text{call}}$): SAR 25 per contacted member.
+    -  Cost of Unprevented Lapse ($C_{\text{lapse}}$): SAR 600 lost LTV/revenue per churned member.
+    - Intervention Efficacy ($p_{\text{save}}$): 1 in 4 ($25\%$) would-be lapses are saved when called.
+    - Expected Value of Calling a True Lapse: $0.25 \times \text{SAR } 600 - \text{SAR } 25 = +\text{SAR } 125$ net gain.
+    - Expected Value of Calling a Non-Lapse (False Alarm): $-\text{SAR } 25$ (wasted call cost).
+    - Break-Even Probability Threshold ($p^*$): Calling is profitable whenever $p \times (0.25 \times 600) - 25 > 0 \implies p > \frac{25}{150} \approx \mathbf{0.1667}$ ($16.7\%$).
+    - Capacity Constraint: Maximum 20% of expiring memberships can be called per month. Thus, the operational threshold is $\max(0.1667, \text{80th percentile of predicted risk})$.
+  * Excluded Columns (Leakage & Identifiers):
+    - member_id (Identifier; used only for grouping/error slicing, never as a feature).
+    - period_end (Used strictly for chronological splitting, dropped before training unless extracted into cyclical month/seasonality features).
+    - Any post-cutoff columns (e.g., renewal_payment_date, cancellation_reason, retention_call_outcome, post_expiry_visits, final_status_code).
