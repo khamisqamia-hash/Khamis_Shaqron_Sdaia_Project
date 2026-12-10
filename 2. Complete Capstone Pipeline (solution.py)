@@ -1,0 +1,258 @@
+"""
+SDAIA Academy AE-201 Capstone: Wadi Renewals Non-Renewal Prediction
+Reproducible, leakage-free tabular ML pipeline with decision-cost optimization.
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.calibration import CalibrationDisplay, calibration_curve
+from sklearn.metrics import (
+    average_precision_score,
+    roc_auc_score,
+    brier_score_loss,
+    precision_recall_curve,
+    confusion_matrix
+)
+from sklearn.model_selection import TimeSeriesSplit
+
+# ---------------------------------------------------------
+# 0. REPRODUCIBILITY & CONSTANTS
+# ---------------------------------------------------------
+SEED = 42
+np.random.seed(SEED)
+
+DATA_URL = "https://raw.githubusercontent.com/SDAIAAcademy/ae-201/main/labs/capstone/wadi_renewals.csv"
+TARGET = "lapsed"
+ENTITY_COL = "member_id"
+TIME_COL = "period_end"
+
+CALL_COST = 25.0       # SAR
+LAPSE_COST = 600.0     # SAR
+SAVE_RATE = 0.25       # 1 in 4 saves
+CAPACITY_PCT = 0.20    # Max 20% call volume
+
+# ---------------------------------------------------------
+# 1. LOAD & CHRONOLOGICAL SPLIT (Step 3)
+# ---------------------------------------------------------
+df = pd.read_csv(DATA_URL)
+df[TIME_COL] = pd.to_datetime(df[TIME_COL])
+df = df.sort_values([TIME_COL, ENTITY_COL]).reset_index(drop=True)
+
+# Reserve final 20% chronological block as locked Test Set (never touched until Step 8/9)
+split_idx = int(len(df) * 0.80)
+train_val_df = df.iloc[:split_idx].copy()
+test_df = df.iloc[split_idx:].copy()
+
+print(f"Total rows: {len(df)} | Train+Val: {len(train_val_df)} | Locked Test: {len(test_df)}")
+print(f"Train+Val period: {train_val_df[TIME_COL].min().date()} to {train_val_df[TIME_COL].max().date()}")
+print(f"Test period:      {test_df[TIME_COL].min().date()} to {test_df[TIME_COL].max().date()}")
+
+# ---------------------------------------------------------
+# 4. LEAKAGE AUDIT FUNCTION
+# ---------------------------------------------------------
+def audit_leakage(data: pd.DataFrame, target: str) -> list:
+    """
+    Detects suspiciously high single-feature correlations/AUCs and post-outcome naming patterns.
+    """
+    suspect_keywords = ["cancel", "renew", "outcome", "after", "post", "status", "refund", "final"]
+    flagged = []
+    
+    for col in data.columns:
+        if col in [target, ENTITY_COL, TIME_COL]:
+            continue
+        # Check naming convention
+        if any(kw in col.lower() for kw in suspect_keywords):
+            flagged.append((col, "Name implies post-prediction event"))
+        # Check univariate AUC > 0.90 (red flag in behavioral churn)
+        elif pd.api.types.is_numeric_dtype(data[col]):
+            valid = data[[col, target]].dropna()
+            if valid[col].nunique() > 1:
+                auc = roc_auc_score(valid[target], valid[col])
+                auc = max(auc, 1 - auc)
+                if auc > 0.90:
+                    flagged.append((col, f"Univariate AUC = {auc:.4f} (>0.90 threshold)"))
+    return flagged
+
+leaks = audit_leakage(train_val_df, TARGET)
+print("\n--- Leakage Audit Findings ---")
+for col, reason in leaks:
+    print(f"FLAGGED: {col} -> {reason}")
+
+# Remove identified leaky columns + ID/Time from modeling features
+leaky_cols = [col for col, _ in leaks]
+drop_cols = [TARGET, ENTITY_COL, TIME_COL] + leaky_cols
+feature_cols = [c for c in train_val_df.columns if c not in drop_cols]
+
+num_cols = train_val_df[feature_cols].select_dtypes(include=["number"]).columns.tolist()
+cat_cols = train_val_df[feature_cols].select_dtypes(exclude=["number"]).columns.tolist()
+
+# ---------------------------------------------------------
+# 3. PREPROCESSING PIPELINE (Fit ONLY inside CV folds)
+# ---------------------------------------------------------
+def build_preprocessor(numeric_features, categorical_features, scale_numeric=True):
+    num_steps = [("imputer", SimpleImputer(strategy="median"))]
+    if scale_numeric:
+        num_steps.append(("scaler", StandardScaler()))
+        
+    cat_steps = [
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+    ]
+    
+    return ColumnTransformer(
+        transformers=[
+            ("num", Pipeline(num_steps), numeric_features),
+            ("cat", Pipeline(cat_steps), categorical_features)
+        ]
+    )
+
+# ---------------------------------------------------------
+# 2 & 5. BASELINES & MODEL COMPARISON (TimeSeriesSplit CV)
+# ---------------------------------------------------------
+tscv = TimeSeriesSplit(n_splits=5)
+
+models = {
+    "Dummy (No-Action)": DummyClassifier(strategy="most_frequent"),
+    "Logistic Regression (L2)": Pipeline([
+        ("prep", build_preprocessor(num_cols, cat_cols, scale_numeric=True)),
+        ("clf", LogisticRegression(C=1.0, max_iter=1000, random_state=SEED))
+    ]),
+    "HistGradientBoosting": Pipeline([
+        ("prep", build_preprocessor(num_cols, cat_cols, scale_numeric=False)),
+        ("clf", HistGradientBoostingClassifier(
+            max_iter=200, learning_rate=0.05, max_leaf_nodes=31,
+            min_samples_leaf=30, l2_regularization=1.0, random_state=SEED
+        ))
+    ])
+}
+
+cv_results = {name: {"pr_auc": [], "roc_auc": [], "brier": []} for name in models}
+oof_preds = {name: np.zeros(len(train_val_df)) for name in models}
+oof_mask = np.zeros(len(train_val_df), dtype=bool)
+
+X_tv = train_val_df[feature_cols]
+y_tv = train_val_df[TARGET].values
+
+for fold, (tr_idx, va_idx) in enumerate(tscv.split(X_tv)):
+    X_tr, y_tr = X_tv.iloc[tr_idx], y_tv[tr_idx]
+    X_va, y_va = X_tv.iloc[va_idx], y_tv[va_idx]
+    oof_mask[va_idx] = True
+    
+    for name, model in models.items():
+        model.fit(X_tr, y_tr)
+        probs = model.predict_proba(X_va)[:, 1]
+        oof_preds[name][va_idx] = probs
+        
+        cv_results[name]["pr_auc"].append(average_precision_score(y_va, probs))
+        cv_results[name]["roc_auc"].append(roc_auc_score(y_va, probs))
+        cv_results[name]["brier"].append(brier_score_loss(y_va, probs))
+
+print("\n--- 5-Fold Chronological CV Results (Mean ± SD) ---")
+for name, metrics in cv_results.items():
+    print(
+        f"{name:26s} | PR-AUC: {np.mean(metrics['pr_auc']):.4f} ± {np.std(metrics['pr_auc']):.4f} | "
+        f"ROC-AUC: {np.mean(metrics['roc_auc']):.4f} ± {np.std(metrics['roc_auc']):.4f} | "
+        f"Brier: {np.mean(metrics['brier']):.4f} ± {np.std(metrics['brier']):.4f}"
+    )
+
+# ---------------------------------------------------------
+# 6. DECISION COST & THRESHOLD OPTIMIZATION
+# ---------------------------------------------------------
+def compute_net_savings(y_true, y_prob, capacity_pct=0.20):
+    """
+    Ranks members by predicted risk. Calls top K up to capacity_pct,
+    provided expected value > 0 (p > 25 / (0.25 * 600) = 0.1667).
+    """
+    n = len(y_true)
+    max_calls = int(np.floor(n * capacity_pct))
+    breakeven_p = CALL_COST / (SAVE_RATE * LAPSE_COST)
+    
+    # Sort descending by risk
+    order = np.argsort(-y_prob)
+    eligible = order[y_prob[order] >= breakeven_p]
+    called_idx = eligible[:max_calls]
+    
+    called_mask = np.zeros(n, dtype=bool)
+    called_mask[called_idx] = True
+    
+    # Baseline cost (do nothing): every lapse costs SAR 600
+    baseline_cost = np.sum(y_true == 1) * LAPSE_COST
+    
+    # Intervention cost:
+    # - Called members cost SAR 25
+    # - Called true lapses have 75% chance of still lapsing (25% saved)
+    # - Uncalled true lapses have 100% chance of lapsing
+    total_call_spend = np.sum(called_mask) * CALL_COST
+    saved_lapses = np.sum((y_true == 1) & called_mask) * SAVE_RATE
+    remaining_lapse_cost = (np.sum(y_true == 1) - saved_lapses) * LAPSE_COST
+    
+    total_cost = total_call_spend + remaining_lapse_cost
+    net_savings = baseline_cost - total_cost
+    coverage = np.mean(called_mask)
+    threshold_used = y_prob[called_idx[-1]] if len(called_idx) > 0 else 1.0
+    
+    return {
+        "threshold": threshold_used,
+        "coverage": coverage,
+        "calls_made": int(np.sum(called_mask)),
+        "expected_saves": saved_lapses,
+        "net_savings_sar": net_savings,
+        "savings_per_member_sar": net_savings / n
+    }
+
+val_y = y_tv[oof_mask]
+for name in ["Logistic Regression (L2)", "HistGradientBoosting"]:
+    res = compute_net_savings(val_y, oof_preds[name][oof_mask], CAPACITY_PCT)
+    print(f"\n[{name} - OOF Validation Economics]")
+    print(f"  Operating Threshold : {res['threshold']:.4f}")
+    print(f"  Call Coverage       : {res['coverage']*100:.1f}% ({res['calls_made']} calls)")
+    print(f"  Expected Saves      : {res['expected_saves']:.1f} memberships")
+    print(f"  Net Savings         : SAR {res['net_savings_sar']:,.2f} (SAR {res['savings_per_member_sar']:.2f}/member)")
+
+# ---------------------------------------------------------
+# 8. PAIRED BOOTSTRAP COMPARISON ON LOCKED TEST SET
+# ---------------------------------------------------------
+# Fit final models on full Train+Val and evaluate once on locked Test Set
+X_test = test_df[feature_cols]
+y_test = test_df[TARGET].values
+
+lr_final = models["Logistic Regression (L2)"].fit(X_tv, y_tv)
+gb_final = models["HistGradientBoosting"].fit(X_tv, y_tv)
+
+p_lr_test = lr_final.predict_proba(X_test)[:, 1]
+p_gb_test = gb_final.predict_proba(X_test)[:, 1]
+
+# Paired bootstrap for PR-AUC difference & Net Savings difference
+n_boot = 2000
+rng = np.random.default_rng(SEED)
+diffs_prauc = []
+diffs_savings = []
+
+for _ in range(n_boot):
+    idx = rng.integers(0, len(y_test), len(y_test))
+    yb = y_test[idx]
+    if yb.sum() == 0:
+        continue
+    diffs_prauc.append(
+        average_precision_score(yb, p_gb_test[idx]) - average_precision_score(yb, p_lr_test[idx])
+    )
+    sav_gb = compute_net_savings(yb, p_gb_test[idx], CAPACITY_PCT)["savings_per_member_sar"]
+    sav_lr = compute_net_savings(yb, p_lr_test[idx], CAPACITY_PCT)["savings_per_member_sar"]
+    diffs_savings.append(sav_gb - sav_lr)
+
+ci_prauc = np.percentile(diffs_prauc, [2.5, 97.5])
+ci_sav = np.percentile(diffs_savings, [2.5, 97.5])
+
+print("\n--- Locked Test Set: Challenger (HGB) vs Baseline (LogReg) ---")
+print(f"PR-AUC Diff (HGB - LR)      : {np.mean(diffs_prauc):+.4f} (95% CI: [{ci_prauc[0]:+.4f}, {ci_prauc[1]:+.4f}])")
+print(f"Net Savings Diff/Member     : SAR {np.mean(diffs_savings):+.2f} (95% CI: [SAR {ci_sav[0]:+.2f}, SAR {ci_sav[1]:+.2f}])")
