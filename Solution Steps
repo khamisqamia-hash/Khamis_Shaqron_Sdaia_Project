@@ -1,0 +1,39 @@
+- Baselines
+  * No-Action / Majority-Class Baseline: Predicts lapsed = 0 for all members. Makes $0$ retention calls, incurs $\text{SAR } 0$ call spend, and absorbs $\text{SAR } 600 \times N_{\text{lapses}}$ in unmitigated churn losses.
+  * Simple Heuristic Rule: Rank members by a single behavioral risk indicator (e.g., lowest recent check-in/usage frequency or shortest tenure) and call the top 20% expiring next month. Evaluated on the exact same validation folds using PR-AUC and Net Savings (SAR) so every model must beat this operational heuristic to justify deployment.
+- Preparation & Validation Strategy
+  * Validation Choice (Chronological TimeSeriesSplit + Locked Future Holdout): Random splitting leaks future macroeconomic/seasonal shifts and allows the same member_id across multiple renewal cycles to appear in both train and validation folds. Sorting strictly by period_end, holding out the final 20% chronologically as a one-time test block, and running 5-fold expanding-window TimeSeriesSplit on the first 80% mirrors real-world monthly batch scoring.
+  * Zero-Leakage Pipeline: SimpleImputer, StandardScaler (for regularized linear models), and OneHotEncoder(handle_unknown="ignore") are encapsulated inside a ColumnTransformer inside the Pipeline, guaranteeing statistics (medians, means, categories) are computed strictly on each training fold.
+- Leakage Audit Protocol
+  * Detection Methods:
+    1- Schema & Timestamp Inspection: Checking every column against the prediction cutoff ($T - 30\text{ days}$). Any variable updated at or after period_end (such as payment settlement flags, post-expiry grace-period activity, or retention agent dispositions) is flagged.
+    2- Univariate Separation Check: Computing single-feature ROC-AUC on training folds. Any feature exceeding $\text{AUC} > 0.90$ in consumer subscription renewal is audited for target encoding or post-outcome leakage.
+  * Reporting: Log the validation PR-AUC and Net Savings before removing the leaked feature(s) (which typically exhibits an unrealistic $\text{PR-AUC} > 0.95$) versus after removal (the true deployable signal).
+- Model Comparison
+  * Compare three tiers across identical validation folds (reporting Mean ± Standard Deviation for PR-AUC, ROC-AUC, and Brier Score):
+    1- No-Action / Rule Baseline
+    2- Regularized Logistic Regression (L2 penalty): Strong, well-calibrated linear benchmark.
+    3- Gradient-Boosted Trees (HistGradientBoostingClassifier): Captures non-linear interactions (e.g., tenure $\times$ recent usage drop $\times$ billing tier).
+- Evaluation, Calibration & Operating Threshold
+  * Plots: Generate a Precision-Recall Curve (crucial when positive lapses are the minority class) and a Reliability / Calibration Curve (CalibrationDisplay) to verify that predicted probabilities match empirical lapse frequencies—necessary because expected-value math relies on calibrated probabilities.
+  * Threshold Selection:
+    1- Theoretical economic floor: $p \ge \frac{25}{0.25 \times 600} = 0.1667$.
+    2- Operational constraint: Call volume cannot exceed 20% of expiring memberships.
+    3- Therefore, sort expiring members by calibrated risk $\hat{p}_i$ and call the top $\min(20\% \text{ of cohort}, \{i : \hat{p}_i \ge 0.1667\})$.
+- Error Analysis & Slice Investigation
+  * Slice Evaluation: Break down validation predictions across at least three business-relevant cohorts—for example:
+    1- Membership Tenure (New: <= 3 months, Mid: 4–12 months, Tenured: > 12 months)
+    2- Plan / Billing Tier (Monthly vs. Annual)
+    3- Acquisition Channel / Branch
+  * Targeted Iteration: Identify the slice with the lowest recall at the 20% capacity cutoff or worst Brier calibration error (commonly New Members due to sparse historical usage). Test one concrete hypothesis—such as adding an interaction/ratio feature (visits_last_14d / visits_prior_14d or missing-indicator flags)—and report the metric delta across all slices to verify fixing the weak slice does not degrade performance elsewhere.
+- Statistical Comparison with Uncertainty
+  * Paired Bootstrap on Matched Test Rows: Resample the locked test set with replacement ($B = 2,000$ iterations), evaluating both the challenger (HistGradientBoosting) and the baseline (LogisticRegression) on the exact same bootstrap sample to compute the 95% confidence interval of $\Delta \text{PR-AUC}$ and $\Delta \text{Net Savings per Member}$.
+  * Adoption Rule: Define a Minimum Worthwhile Effect (MWE) prior to touching the test set (e.g., $\Delta \text{Net Savings} \ge +\text{SAR } 2.00\text{/member}$ or $\Delta \text{PR-AUC} \ge +0.015$, justifying the added maintenance complexity of boosted trees over logistic regression). Adopt the challenger only if the lower bound of the 95% CI exceeds the MWE.
+- Responsible Use & Reproducibility
+  * Harms Analysis:
+    1- Missed Cases (False Negatives): High-risk members do not receive a retention call and churn, costing SAR 600 in lost revenue and potentially indicating systematic under-serving of specific member segments (e.g., newer or quieter members).
+    2- False Alarms (False Positives): Calling members who would have renewed anyway wastes SAR 25 per call, consumes scarce agent capacity (displacing true at-risk members due to the 20% cap), and risks annoying satisfied customers with unnecessary outbound sales calls.
+  * Data Minimization: Strip all PII (member_id, names, phone numbers, exact addresses) from the modeling feature matrix; re-attach member_id only in the secure CRM export step for the final approved call list.
+  * Validation Limitations: Offline historical data assumes the historical 25% save rate holds uniformly across all risk tiers and demographics (whereas extreme high-risk churners may be harder to save than borderline ones). Post-deployment, run an A/B holdout (e.g., 10% randomized control group within the top 20% risk tier) to measure true causal lift.
+- Reproducibility Artifacts:
+  * Fixed global seed (SEED = 42).
